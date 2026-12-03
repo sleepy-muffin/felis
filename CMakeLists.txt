@@ -43,6 +43,7 @@ option(FELIS_BUILD_NET "Build the external module (Boost.JSON helpers)" ON)
 option(FELIS_BUILD_SQLITE3 "Build the sqlite3 module" ON)
 option(FELIS_BUILD_IMAGE "Build the image module (OpenGL/JPEG/PNG)" ON)
 option(FELIS_BUILD_AUDIO "Build the audio module (opus/opusfile/mpg123/lame)" ON)
+option(FELIS_BUILD_TESTS "Build the tests" ON)
 
 find_package(Boost REQUIRED COMPONENTS json regex)
 
@@ -263,4 +264,7 @@ target_link_libraries(felis INTERFACE ${FELIS_MODULE_TARGETS})
 if(PROJECT_IS_TOP_LEVEL)
     enable_testing()
 endif()
-add_subdirectory(tests)
+
+if(FELIS_BUILD_TESTS)
+    add_subdirectory(tests)
+endif()
