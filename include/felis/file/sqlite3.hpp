@@ -117,6 +117,10 @@ public:
   // Persists an encrypted connection immediately. No-op for plaintext
   // connections. The connection still saves again on destruction.
   void save();
+  // Re-encrypts the database under a new password with a fresh random salt.
+  // The in-memory database is unchanged; only the key/salt (and the on-disk
+  // file) are replaced. Throws for plaintext connections.
+  void change_password(std::string_view new_password);
 
 private:
   void open_plain(std::string_view path);

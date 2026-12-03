@@ -393,5 +393,27 @@ void connection::save() {
     save_encrypted();
 }
 
+void connection::change_password(std::string_view new_password) {
+  std::scoped_lock lock(mutex_);
+  if (!vault_)
+    throw std::runtime_error("Cannot change the password of a plaintext database");
+
+  const felis::crypto::Salt old_salt = vault_->salt;
+  const felis::crypto::Key old_key = vault_->key;
+
+  vault_->salt = felis::crypto::random_salt();
+  vault_->key = felis::crypto::derive_key(new_password, vault_->salt);
+
+  try {
+    // Re-encrypts the current in-memory image with the new key and salt.
+    save_encrypted();
+  } catch (...) {
+    // Leave the connection consistent with the file that is still on disk.
+    vault_->salt = old_salt;
+    vault_->key = old_key;
+    throw;
+  }
+}
+
 
 } // namespace felis::sqlite
