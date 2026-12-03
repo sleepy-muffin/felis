@@ -3,6 +3,7 @@
 #include "felis/common.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,6 +24,11 @@ namespace felis::sqlite
 // // //
 
 class statement;
+
+// Opaque at-rest encryption state (path, derived key and salt). Defined in
+// src/file/sqlite3.cpp; a null pointer means the connection is an ordinary
+// plaintext database.
+struct encrypted_database;
 
 
 struct sqlite_binder : felis::iter_args<sqlite_binder> {
@@ -93,7 +99,12 @@ private:
 class connection {
 public:
   connection() = delete;
-  explicit connection(std::string_view path);
+
+  explicit connection(
+      std::string_view path,
+      std::optional<std::string> password = std::nullopt
+  );
+
   connection(const connection&) = delete;
   connection& operator=(const connection&) = delete;
   connection(connection&&) = delete;
@@ -104,8 +115,13 @@ public:
   void exec(std::string_view sql) const;
 
 private:
+  void open_plain(std::string_view path);
+  void open_encrypted(std::string_view path, std::string_view password);
+  void save_encrypted();
+
   sqlite3* db_ = nullptr;
   mutable std::mutex mutex_;
+  std::unique_ptr<encrypted_database> vault_;
 };
 
-} // namespace lnb::store
+} // namespace felis::sqlite

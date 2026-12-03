@@ -188,6 +188,7 @@ endif()
 
 if(FELIS_BUILD_SQLITE3)
     find_package(SQLite3 REQUIRED)
+    find_package(OpenSSL REQUIRED)
 
     # SQLite3::SQLite3 is the current target name; older CMake only provides
     # SQLite::SQLite3.
@@ -198,9 +199,12 @@ if(FELIS_BUILD_SQLITE3)
     endif()
 
     felis_add_module(sqlite3 STATIC
-            SOURCES src/sqlite3.cpp
+            SOURCES
+            src/file/sqlite3.cpp
+            src/file/crypto.cpp
+
             PUBLIC felis::common
-            PRIVATE ${FELIS_SQLITE3_TARGET}
+            PRIVATE ${FELIS_SQLITE3_TARGET} OpenSSL::Crypto
     )
 endif()
 

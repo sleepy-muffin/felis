@@ -1,19 +1,35 @@
 //
 // Created by menv on 10/19/26.
 //
-#include "felis/sqlite3.hpp"
+#include "felis/file/sqlite3.hpp"
 
 #include "felis/legacy.hpp"
 
+#include "felis/file/crypto.hpp"
+
 #include <sqlite3.h>
 
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace felis::sqlite {
 
-namespace {
+// At-rest encryption state for a `connection` opened with a password. Kept out
+// of the public header so the crypto details and the absolute path stay private.
+struct encrypted_database {
+  std::filesystem::path path;
+  felis::crypto::Key key{};
+  felis::crypto::Salt salt{};
+};
+
+namespace detail {
 
 [[noreturn]] void raise(std::string_view context, sqlite3 *db) {
   const char *message = db != nullptr ? sqlite3_errmsg(db) : "unknown SQLite error";
@@ -21,7 +37,47 @@ namespace {
       std::string(context) + ": " + (message != nullptr ? message : "unknown"));
 }
 
-} // namespace
+// Opens an in-memory database and, when `image` is non-empty, loads it through
+// sqlite3_deserialize so writes land in that buffer. On success the new handle
+// is stored in *db; on failure it is closed again and an exception is thrown.
+void open_memory(sqlite3 **db, const felis::crypto::Bytes &image) {
+  sqlite3 *handle = nullptr;
+  if (sqlite3_open(":memory:", &handle) != SQLITE_OK) {
+    const std::string error =
+        handle != nullptr ? sqlite3_errmsg(handle) : "unknown SQLite error";
+    if (handle != nullptr) {
+      sqlite3_close(handle);
+    }
+    throw std::runtime_error("Failed to open in-memory SQLite database: " + error);
+  }
+
+  if (!image.empty()) {
+    auto *buffer = static_cast<unsigned char *>(sqlite3_malloc64(image.size()));
+    if (buffer == nullptr) {
+      sqlite3_close(handle);
+      throw std::bad_alloc();
+    }
+    std::memcpy(buffer, image.data(), image.size());
+
+    const auto size = static_cast<sqlite3_int64>(image.size());
+    // FREEONCLOSE hands ownership of `buffer` to SQLite (including on failure),
+    // and RESIZEABLE lets the database grow as rows are written.
+    const int rc = sqlite3_deserialize(
+        handle, "main", buffer, size, size,
+        SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);
+    if (rc != SQLITE_OK) {
+      const std::string error = sqlite3_errmsg(handle);
+      sqlite3_close(handle);
+      throw std::runtime_error("Failed to load encrypted database: " + error);
+    }
+  }
+
+  *db = handle;
+}
+
+} // namespace detail
+
+using detail::raise;
 
 statement::statement(sqlite3 *db, sqlite3_stmt *stmt, std::unique_lock<std::mutex> lock)
     : lock_(std::move(lock)), stmt_(stmt), db_(db) {}
@@ -183,7 +239,31 @@ std::optional<std::string> statement::column_text_opt(int index) const {
 
 int statement::changes() const { return sqlite3_changes(db_); }
 
-connection::connection(std::string_view path) {
+connection::connection(std::string_view path, std::optional<std::string> password) {
+  if (password.has_value()) {
+    open_encrypted(path, *password);
+  } else {
+    open_plain(path);
+  }
+}
+
+void connection::open_plain(std::string_view path) {
+  const std::filesystem::path file_path(path);
+
+  // Fail clearly rather than with SQLite's "file is not a database" when the
+  // caller forgot the password for an encrypted vault.
+  if (std::filesystem::exists(file_path) &&
+      std::filesystem::file_size(file_path) >= 8) {
+    std::ifstream in(file_path, std::ios::binary);
+    felis::crypto::Bytes head(8);
+    if (in && in.read(reinterpret_cast<char *>(head.data()),
+                      static_cast<std::streamsize>(head.size())) &&
+        felis::crypto::has_magic(head)) {
+      throw std::runtime_error("Database '" + file_path.string() +
+                               "' is encrypted; a password is required");
+    }
+  }
+
   const std::string path_string(path);
   const int rc = sqlite3_open(path_string.c_str(), &db_);
   if (rc != SQLITE_OK) {
@@ -201,9 +281,78 @@ connection::connection(std::string_view path) {
   exec("PRAGMA journal_mode = WAL;");
 }
 
+void connection::open_encrypted(std::string_view path, std::string_view password) {
+  auto vault = std::make_unique<encrypted_database>();
+  vault->path = std::filesystem::path(path);
+
+  const bool existing =
+      std::filesystem::exists(vault->path) &&
+      std::filesystem::file_size(vault->path) > 0;
+
+  try {
+    if (existing) {
+      const felis::crypto::Bytes blob = felis::crypto::read_file(vault->path);
+      if (!felis::crypto::has_magic(blob)) {
+        throw std::runtime_error("Database '" + vault->path.string() +
+                                 "' is not an encrypted database");
+      }
+      vault->salt = felis::crypto::extract_salt(blob);
+      vault->key = felis::crypto::derive_key(password, vault->salt);
+      // Decrypts into memory; throws on a wrong password before any write.
+      const felis::crypto::Bytes image = felis::crypto::decrypt(blob, vault->key);
+      detail::open_memory(&db_, image);
+    } else {
+      // New vault: a fresh salt, then an empty in-memory database.
+      vault->salt = felis::crypto::random_salt();
+      vault->key = felis::crypto::derive_key(password, vault->salt);
+      detail::open_memory(&db_, {});
+    }
+
+    // A memory database journals in memory, so WAL is neither possible nor
+    // wanted here; only foreign keys need enabling.
+    exec("PRAGMA foreign_keys = ON;");
+  } catch (...) {
+    if (db_ != nullptr) {
+      sqlite3_close(db_);
+      db_ = nullptr;
+    }
+    throw;
+  }
+
+  vault_ = std::move(vault);
+}
+
+void connection::save_encrypted() {
+  sqlite3_int64 size = 0;
+  unsigned char *image = sqlite3_serialize(db_, "main", &size, 0);
+
+  // A never-written database serializes to nothing. Persist an empty file so a
+  // later open starts from a fresh vault with the same password.
+  if (image == nullptr || size <= 0) {
+    sqlite3_free(image);
+    felis::crypto::write_file_atomic(vault_->path, {});
+    return;
+  }
+
+  felis::crypto::Bytes plaintext(image, image + size);
+  sqlite3_free(image);
+
+  const felis::crypto::Bytes blob =
+      felis::crypto::encrypt(plaintext, vault_->key, vault_->salt);
+  felis::crypto::write_file_atomic(vault_->path, blob);
+}
+
 connection::~connection() {
   std::scoped_lock lock(mutex_);
   if (db_ != nullptr) {
+    if (vault_) {
+      // A destructor must not throw; report a failed save instead.
+      try {
+        save_encrypted();
+      } catch (const std::exception &error) {
+        felis::log::error("Failed to save encrypted database: {}", error.what());
+      }
+    }
     sqlite3_close(db_);
     db_ = nullptr;
   }

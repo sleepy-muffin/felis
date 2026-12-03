@@ -81,3 +81,24 @@ target_link_libraries(
 )
 
 add_test(NAME log-callbacks COMMAND log-callbacks-test)
+
+
+# ========== ---------- ---------- ---------- ==========
+#                         SQLITE
+# ========== ---------- ---------- ---------- ==========
+
+if(FELIS_BUILD_SQLITE3)
+  add_executable(
+    sqlite-crypto-test
+    sqlite_crypto_test.cpp
+  )
+
+  target_link_libraries(
+    sqlite-crypto-test
+    PRIVATE
+      felis::sqlite3
+      Threads::Threads
+  )
+
+  add_test(NAME sqlite-crypto COMMAND sqlite-crypto-test)
+endif()
