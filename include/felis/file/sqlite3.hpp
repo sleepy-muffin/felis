@@ -114,6 +114,10 @@ public:
   [[nodiscard]] statement prepare(std::string_view sql) const;
   void exec(std::string_view sql) const;
 
+  // Persists an encrypted connection immediately. No-op for plaintext
+  // connections. The connection still saves again on destruction.
+  void save();
+
 private:
   void open_plain(std::string_view path);
   void open_encrypted(std::string_view path, std::string_view password);

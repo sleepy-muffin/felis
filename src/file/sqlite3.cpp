@@ -387,4 +387,11 @@ void connection::exec(std::string_view sql) const {
   }
 }
 
+void connection::save() {
+  std::scoped_lock lock(mutex_);
+  if (db_ != nullptr && vault_)
+    save_encrypted();
+}
+
+
 } // namespace felis::sqlite
